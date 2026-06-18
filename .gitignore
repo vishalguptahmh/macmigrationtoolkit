@@ -1,0 +1,11 @@
+# Personal backup data - NEVER commit these
+userdata/
+
+# macOS
+.DS_Store
+.AppleDouble
+.LSOverride
+
+# Backup files
+*.backup
+*.bak
