@@ -557,6 +557,18 @@ restore_config() {
     fi
     echo ""
 
+    # Check and install Git (required for brew bundle)
+    echo "━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━"
+    echo "Checking Git..."
+    echo "━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━"
+    if ! command -v git &> /dev/null; then
+        print_info "Git not found. Installing via Homebrew..."
+        brew install git && print_success "Git installed" || print_error "Git installation failed"
+    else
+        print_success "Git already installed"
+    fi
+    echo ""
+
     # Install Homebrew packages
     echo "━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━"
     echo "Installing Homebrew packages..."
