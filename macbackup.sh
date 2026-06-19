@@ -142,11 +142,13 @@ copy_with_exclusions() {
             exclude_args="$exclude_args --exclude='$pattern'"
         done
 
-        eval "rsync -a $exclude_args '$src' '$dest'" 2>/dev/null
+        mkdir -p "$dest"
+        eval "rsync -a $exclude_args '$src/' '$dest/'" 2>/dev/null
         return $?
     else
         # Fallback to cp without exclusions
-        cp -r "$src" "$dest" 2>/dev/null
+        mkdir -p "$dest"
+        cp -r "$src/." "$dest/" 2>/dev/null
         return $?
     fi
 }
@@ -305,9 +307,11 @@ backup_config() {
         ls -1 ~/Applications/*.app 2>/dev/null | sed 's|.*/Applications/||' | sed 's|.app$||'
     } | sort -u > "$USERDATA_DIR/applications-all.txt"
 
-    # Get Homebrew casks (if Homebrew exists)
+    # Get Homebrew casks (if Homebrew exists) - extract actual .app names
     if command -v brew &> /dev/null; then
-        brew list --cask 2>/dev/null | sort > "$USERDATA_DIR/applications-homebrew.txt"
+        brew list --cask 2>/dev/null | while read -r cask; do
+            brew info --cask "$cask" 2>/dev/null | grep -Eo '.+\.app'
+        done | sed 's|.*/||; s|\.app$||' | sort -u > "$USERDATA_DIR/applications-homebrew.txt"
     else
         touch "$USERDATA_DIR/applications-homebrew.txt"
     fi
@@ -564,6 +568,19 @@ restore_config() {
         return
     fi
 
+    # Resumable restore state
+    RESTORE_STATE_DIR="$USERDATA_DIR/.restore-state"
+    mkdir -p "$RESTORE_STATE_DIR"
+
+    phase_done() { [ -f "$RESTORE_STATE_DIR/$1" ]; }
+    mark_phase_done() { touch "$RESTORE_STATE_DIR/$1"; }
+
+    # Pick correct source: handle legacy nested layout (backup_subdir/<nested>) or flat
+    restore_source() {
+        local backup_subdir=$1 nested=$2
+        if [ -d "$backup_subdir/$nested" ]; then echo "$backup_subdir/$nested"; else echo "$backup_subdir"; fi
+    }
+
     echo "Starting Mac Configuration Restore..."
     echo "Restoring from: $USERDATA_DIR"
     echo ""
@@ -584,7 +601,9 @@ restore_config() {
     echo "━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━"
     echo "Checking Homebrew..."
     echo "━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━"
-    if ! command -v brew &> /dev/null; then
+    if phase_done "homebrew"; then
+        print_success "Homebrew already installed (skipped)"
+    elif ! command -v brew &> /dev/null; then
         print_info "Homebrew not found. Installing..."
         /bin/bash -c "$(curl -fsSL https://raw.githubusercontent.com/Homebrew/install/HEAD/install.sh)"
 
@@ -594,8 +613,10 @@ restore_config() {
             eval "$(/opt/homebrew/bin/brew shellenv)"
         fi
         print_success "Homebrew installed"
+        mark_phase_done "homebrew"
     else
         print_success "Homebrew already installed"
+        mark_phase_done "homebrew"
     fi
     echo ""
 
@@ -603,11 +624,19 @@ restore_config() {
     echo "━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━"
     echo "Checking Git..."
     echo "━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━"
-    if ! command -v git &> /dev/null; then
+    if phase_done "git"; then
+        print_success "Git already installed (skipped)"
+    elif ! command -v git &> /dev/null; then
         print_info "Git not found. Installing via Homebrew..."
-        brew install git && print_success "Git installed" || print_error "Git installation failed"
+        if brew install git; then
+            print_success "Git installed"
+            mark_phase_done "git"
+        else
+            print_error "Git installation failed"
+        fi
     else
         print_success "Git already installed"
+        mark_phase_done "git"
     fi
     echo ""
 
@@ -615,21 +644,38 @@ restore_config() {
     echo "━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━"
     echo "Installing Homebrew packages..."
     echo "━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━"
-    if [ -f "$USERDATA_DIR/Brewfile" ] && [ -s "$USERDATA_DIR/Brewfile" ]; then
+    if phase_done "homebrew-packages"; then
+        print_success "Homebrew packages already installed (skipped)"
+        echo ""
+    elif [ -f "$USERDATA_DIR/Brewfile" ] && [ -s "$USERDATA_DIR/Brewfile" ]; then
         local package_count=$(wc -l < "$USERDATA_DIR/Brewfile" | tr -d ' ')
         print_info "Installing $package_count packages (this may take 30-60 minutes)..."
+        print_warning "Some GUI apps (casks) need your admin password."
+        print_info "You'll be asked once now so installation won't pause later."
         echo ""
 
-        # Run in background and show spinner
-        brew bundle install --file="$USERDATA_DIR/Brewfile" > /tmp/brew-install.log 2>&1 &
-        local brew_pid=$!
-        show_spinner $brew_pid "Installing Homebrew packages..."
+        # Prime sudo once, then keep the credential cache warm in the background
+        sudo -v
+        ( while true; do sudo -n true; sleep 50; kill -0 "$$" 2>/dev/null || exit; done ) &
+        local sudo_keepalive_pid=$!
 
-        wait $brew_pid
-        local brew_exit=$?
+        # Prevent the Mac from sleeping during the long install
+        caffeinate -dimsu &
+        local caffeinate_pid=$!
 
+        # Run in the foreground so progress AND any prompts are visible; also log to file
+        brew bundle install --file="$USERDATA_DIR/Brewfile" 2>&1 | tee /tmp/brew-install.log
+        local brew_exit=${PIPESTATUS[0]}
+
+        # Stop sleep prevention and sudo keep-alive
+        kill "$caffeinate_pid" 2>/dev/null
+        kill "$sudo_keepalive_pid" 2>/dev/null
+        sudo -k
+
+        echo ""
         if [ $brew_exit -eq 0 ]; then
             print_success "Homebrew packages installed"
+            mark_phase_done "homebrew-packages"
         else
             print_warning "Some packages may have failed (check /tmp/brew-install.log)"
         fi
@@ -643,32 +689,59 @@ restore_config() {
     echo "Restoring configuration directories..."
     echo "━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━"
 
-    [ -d "$USERDATA_DIR/claude-config" ] && cp -r "$USERDATA_DIR/claude-config" ~/.claude && print_success "Claude config restored"
-    [ -d "$USERDATA_DIR/cursor-config" ] && cp -r "$USERDATA_DIR/cursor-config" ~/.cursor && print_success "Cursor config restored"
-    [ -d "$USERDATA_DIR/aws-config" ] && cp -r "$USERDATA_DIR/aws-config" ~/.aws && print_success "AWS config restored"
+    if phase_done "config-dirs"; then
+        print_success "Configuration directories already restored (skipped)"
+    else
+        if [ -d "$USERDATA_DIR/claude-config" ]; then
+            src=$(restore_source "$USERDATA_DIR/claude-config" ".claude")
+            mkdir -p ~/.claude && cp -r "$src/." ~/.claude/ && print_success "Claude config restored"
+        fi
+        
+        if [ -d "$USERDATA_DIR/cursor-config" ]; then
+            src=$(restore_source "$USERDATA_DIR/cursor-config" ".cursor")
+            mkdir -p ~/.cursor && cp -r "$src/." ~/.cursor/ && print_success "Cursor config restored"
+        fi
+        
+        if [ -d "$USERDATA_DIR/aws-config" ]; then
+            src=$(restore_source "$USERDATA_DIR/aws-config" ".aws")
+            mkdir -p ~/.aws && cp -r "$src/." ~/.aws/ && print_success "AWS config restored"
+        fi
 
-    if [ -d "$USERDATA_DIR/ssh-config" ]; then
-        cp -r "$USERDATA_DIR/ssh-config" ~/.ssh
-        chmod 700 ~/.ssh
-        chmod 600 ~/.ssh/id_* 2>/dev/null
-        chmod 644 ~/.ssh/*.pub 2>/dev/null
-        print_success "SSH config restored (permissions fixed)"
-    fi
+        if [ -d "$USERDATA_DIR/ssh-config" ]; then
+            src=$(restore_source "$USERDATA_DIR/ssh-config" ".ssh")
+            mkdir -p ~/.ssh && cp -r "$src/." ~/.ssh/
+            chmod 700 ~/.ssh
+            chmod 600 ~/.ssh/id_* 2>/dev/null
+            chmod 644 ~/.ssh/*.pub 2>/dev/null
+            print_success "SSH config restored (permissions fixed)"
+        fi
 
-    [ -d "$USERDATA_DIR/config" ] && cp -r "$USERDATA_DIR/config" ~/.config && print_success ".config directory restored"
-    [ -d "$USERDATA_DIR/docker-config" ] && cp -r "$USERDATA_DIR/docker-config" ~/.docker && print_success "Docker config restored"
+        if [ -d "$USERDATA_DIR/config" ]; then
+            src=$(restore_source "$USERDATA_DIR/config" ".config")
+            mkdir -p ~/.config && cp -r "$src/." ~/.config/ && print_success ".config directory restored"
+        fi
+        
+        if [ -d "$USERDATA_DIR/docker-config" ]; then
+            src=$(restore_source "$USERDATA_DIR/docker-config" ".docker")
+            mkdir -p ~/.docker && cp -r "$src/." ~/.docker/ && print_success "Docker config restored"
+        fi
 
-    if [ -d "$USERDATA_DIR/kube-config" ]; then
-        cp -r "$USERDATA_DIR/kube-config" ~/.kube
-        chmod 600 ~/.kube/config 2>/dev/null
-        print_success "Kubernetes config restored"
-    fi
+        if [ -d "$USERDATA_DIR/kube-config" ]; then
+            src=$(restore_source "$USERDATA_DIR/kube-config" ".kube")
+            mkdir -p ~/.kube && cp -r "$src/." ~/.kube/
+            chmod 600 ~/.kube/config 2>/dev/null
+            print_success "Kubernetes config restored"
+        fi
 
-    if [ -d "$USERDATA_DIR/gnupg-backup" ]; then
-        cp -r "$USERDATA_DIR/gnupg-backup" ~/.gnupg
-        chmod 700 ~/.gnupg
-        chmod 600 ~/.gnupg/*.gpg 2>/dev/null
-        print_success "GPG keys restored"
+        if [ -d "$USERDATA_DIR/gnupg-backup" ]; then
+            src=$(restore_source "$USERDATA_DIR/gnupg-backup" ".gnupg")
+            mkdir -p ~/.gnupg && cp -r "$src/." ~/.gnupg/
+            chmod 700 ~/.gnupg
+            chmod 600 ~/.gnupg/*.gpg 2>/dev/null
+            print_success "GPG keys restored"
+        fi
+        
+        mark_phase_done "config-dirs"
     fi
     echo ""
 
@@ -676,36 +749,56 @@ restore_config() {
     echo "━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━"
     echo "Restoring shell configuration..."
     echo "━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━"
-    [ -f "$USERDATA_DIR/zshrc" ] && cp "$USERDATA_DIR/zshrc" ~/.zshrc && print_success ".zshrc restored"
-    [ -f "$USERDATA_DIR/zprofile" ] && cp "$USERDATA_DIR/zprofile" ~/.zprofile && print_success ".zprofile restored"
-    [ -f "$USERDATA_DIR/bashrc" ] && cp "$USERDATA_DIR/bashrc" ~/.bashrc && print_success ".bashrc restored"
-    [ -f "$USERDATA_DIR/bash_profile" ] && cp "$USERDATA_DIR/bash_profile" ~/.bash_profile && print_success ".bash_profile restored"
-    [ -f "$USERDATA_DIR/zshenv" ] && cp "$USERDATA_DIR/zshenv" ~/.zshenv && print_success ".zshenv restored"
+    if phase_done "shell-configs"; then
+        print_success "Shell configuration already restored (skipped)"
+    else
+        [ -f "$USERDATA_DIR/zshrc" ] && cp "$USERDATA_DIR/zshrc" ~/.zshrc && print_success ".zshrc restored"
+        [ -f "$USERDATA_DIR/zprofile" ] && cp "$USERDATA_DIR/zprofile" ~/.zprofile && print_success ".zprofile restored"
+        [ -f "$USERDATA_DIR/bashrc" ] && cp "$USERDATA_DIR/bashrc" ~/.bashrc && print_success ".bashrc restored"
+        [ -f "$USERDATA_DIR/bash_profile" ] && cp "$USERDATA_DIR/bash_profile" ~/.bash_profile && print_success ".bash_profile restored"
+        [ -f "$USERDATA_DIR/zshenv" ] && cp "$USERDATA_DIR/zshenv" ~/.zshenv && print_success ".zshenv restored"
+        mark_phase_done "shell-configs"
+    fi
     echo ""
 
     # Restore Git config
     echo "━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━"
     echo "Restoring Git configuration..."
     echo "━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━"
-    [ -f "$USERDATA_DIR/gitconfig" ] && cp "$USERDATA_DIR/gitconfig" ~/.gitconfig && print_success ".gitconfig restored"
-    [ -f "$USERDATA_DIR/gitignore_global" ] && cp "$USERDATA_DIR/gitignore_global" ~/.gitignore_global && print_success ".gitignore_global restored"
+    if phase_done "git-config"; then
+        print_success "Git configuration already restored (skipped)"
+    else
+        [ -f "$USERDATA_DIR/gitconfig" ] && cp "$USERDATA_DIR/gitconfig" ~/.gitconfig && print_success ".gitconfig restored"
+        [ -f "$USERDATA_DIR/gitignore_global" ] && cp "$USERDATA_DIR/gitignore_global" ~/.gitignore_global && print_success ".gitignore_global restored"
+        mark_phase_done "git-config"
+    fi
     echo ""
 
     # Restore other configs
     echo "━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━"
     echo "Restoring other configurations..."
     echo "━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━"
-    [ -f "$USERDATA_DIR/npmrc" ] && cp "$USERDATA_DIR/npmrc" ~/.npmrc && print_success ".npmrc restored"
-    [ -f "$USERDATA_DIR/vimrc" ] && cp "$USERDATA_DIR/vimrc" ~/.vimrc && print_success ".vimrc restored"
-    [ -f "$USERDATA_DIR/tmux.conf" ] && cp "$USERDATA_DIR/tmux.conf" ~/.tmux.conf && print_success ".tmux.conf restored"
-    [ -f "$USERDATA_DIR/netrc" ] && cp "$USERDATA_DIR/netrc" ~/.netrc && chmod 600 ~/.netrc && print_success ".netrc restored"
+    if phase_done "other-configs"; then
+        print_success "Other configurations already restored (skipped)"
+    else
+        [ -f "$USERDATA_DIR/npmrc" ] && cp "$USERDATA_DIR/npmrc" ~/.npmrc && print_success ".npmrc restored"
+        [ -f "$USERDATA_DIR/vimrc" ] && cp "$USERDATA_DIR/vimrc" ~/.vimrc && print_success ".vimrc restored"
+        [ -f "$USERDATA_DIR/tmux.conf" ] && cp "$USERDATA_DIR/tmux.conf" ~/.tmux.conf && print_success ".tmux.conf restored"
+        [ -f "$USERDATA_DIR/netrc" ] && cp "$USERDATA_DIR/netrc" ~/.netrc && chmod 600 ~/.netrc && print_success ".netrc restored"
+        mark_phase_done "other-configs"
+    fi
     echo ""
 
     # Restore VS Code
-    if [ -d "$USERDATA_DIR/vscode-user" ]; then
+    if phase_done "vscode"; then
+        print_success "VS Code settings already restored (skipped)"
+        echo ""
+    elif [ -d "$USERDATA_DIR/vscode-user" ]; then
+        src=$(restore_source "$USERDATA_DIR/vscode-user" "User")
         mkdir -p ~/Library/Application\ Support/Code/User
-        cp -r "$USERDATA_DIR/vscode-user/"* ~/Library/Application\ Support/Code/User/
+        cp -r "$src/." ~/Library/Application\ Support/Code/User/
         print_success "VS Code settings restored"
+        mark_phase_done "vscode"
         echo ""
     fi
 
@@ -792,9 +885,13 @@ view_backup() {
         local homebrew_apps=$(wc -l < "$USERDATA_DIR/applications-homebrew.txt" 2>/dev/null | tr -d ' ')
         local manual_apps=$(wc -l < "$USERDATA_DIR/applications-manual.txt" 2>/dev/null | tr -d ' ')
         
+        # Default to 0 if empty
+        homebrew_apps=${homebrew_apps:-0}
+        manual_apps=${manual_apps:-0}
+        
         print_success "Applications: $total_apps total"
-        [ $homebrew_apps -gt 0 ] && echo "    - $homebrew_apps via Homebrew (auto-restore)"
-        [ $manual_apps -gt 0 ] && echo "    - $manual_apps manual installs (manual reinstall needed)"
+        [ "$homebrew_apps" -gt 0 ] && echo "    - $homebrew_apps via Homebrew (auto-restore)"
+        [ "$manual_apps" -gt 0 ] && echo "    - $manual_apps manual installs (manual reinstall needed)"
     fi
     
     [ -d "$USERDATA_DIR/claude-config" ] && print_success "Claude config"
@@ -1083,64 +1180,3 @@ fi
 
 # Run main menu
 main
-
-# Function to show about/credits
-show_about() {
-    print_header
-    echo "━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━"
-    echo "              About & Credits"
-    echo "━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━"
-    echo ""
-    echo "  Mac Migration Toolkit v${VERSION}"
-    echo ""
-    echo "  A comprehensive backup and restore solution"
-    echo "  for macOS that makes laptop migrations easy."
-    echo ""
-    echo "━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━"
-    echo "  Created by"
-    echo "━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━"
-    echo ""
-    echo "     ██╗   ██╗██╗███████╗██╗  ██╗"
-    echo "     ██║   ██║██║██╔════╝██║  ██║"
-    echo "     ██║   ██║██║███████╗███████║"
-    echo "     ╚██╗ ██╔╝██║╚════██║██╔══██║"
-    echo "      ╚████╔╝ ██║███████║██║  ██║"
-    echo "       ╚═══╝  ╚═╝╚══════╝╚═╝  ╚═╝"
-    echo ""
-    echo "  ${AUTHOR}"
-    echo "  ${AUTHOR_URL}"
-    echo ""
-    echo "━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━"
-    echo "  Features"
-    echo "━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━"
-    echo ""
-    echo "  ✓ Automated Homebrew backup & restore"
-    echo "  ✓ All configuration files preserved"
-    echo "  ✓ SSH keys & AWS credentials included"
-    echo "  ✓ Developer tools & IDE settings"
-    echo "  ✓ Progress indicators for long operations"
-    echo "  ✓ Failure-resistant (won't crash on missing items)"
-    echo "  ✓ Team-friendly distribution"
-    echo "  ✓ Clean separation of scripts and data"
-    echo ""
-    echo "━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━"
-    echo "  License"
-    echo "━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━"
-    echo ""
-    echo "  Free to use, modify, and distribute"
-    echo "  © 2026 ${AUTHOR}"
-    echo ""
-    echo "━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━"
-    echo ""
-    echo "  Thank you for using Mac Migration Toolkit!"
-    echo ""
-    echo "  If this saved you time, consider:"
-    echo "  • Sharing it with your team"
-    echo "  • Contributing improvements"
-    echo "  • Providing feedback"
-    echo ""
-    echo "━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━"
-    echo ""
-
-    read -p "Press Enter to continue..."
-}
