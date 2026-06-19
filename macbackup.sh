@@ -648,8 +648,9 @@ restore_config() {
         print_success "Homebrew packages already installed (skipped)"
         echo ""
     elif [ -f "$USERDATA_DIR/Brewfile" ] && [ -s "$USERDATA_DIR/Brewfile" ]; then
-        local package_count=$(wc -l < "$USERDATA_DIR/Brewfile" | tr -d ' ')
-        print_info "Installing $package_count packages (this may take 30-60 minutes)..."
+        # Count installable entries for progress tracking
+        local total=$(grep -cE '^(tap|brew|cask|vscode|npm) ' "$USERDATA_DIR/Brewfile")
+        print_info "Installing $total items (this may take 30-60 minutes)..."
         print_warning "Some GUI apps (casks) need your admin password."
         print_info "You'll be asked once now so installation won't pause later."
         echo ""
@@ -663,9 +664,108 @@ restore_config() {
         caffeinate -dimsu &
         local caffeinate_pid=$!
 
-        # Run in the foreground so progress AND any prompts are visible; also log to file
-        brew bundle install --file="$USERDATA_DIR/Brewfile" 2>&1 | tee /tmp/brew-install.log
-        local brew_exit=${PIPESTATUS[0]}
+        # Install each package one-by-one with progress
+        local i=0 failed=0
+        : > /tmp/brew-install.log
+        
+        while IFS= read -r line <&3; do
+            # Skip blank lines and comments
+            [[ -z "$line" || "$line" == \#* ]] && continue
+            
+            # Extract type and name
+            local kind=${line%% *}
+            case "$kind" in
+                tap|brew|cask|vscode|npm) ;;
+                *) continue ;;
+            esac
+            
+            local name=$(printf '%s' "$line" | sed -E 's/^[a-z]+ "([^"]+)".*/\1/')
+            i=$((i+1))
+            
+            # Process based on type
+            case "$kind" in
+                tap)
+                    if brew tap | grep -qx "$name" 2>/dev/null; then
+                        printf "  \033[0;34m[%d/%d]\033[0m %s: %s \033[0;32m(already added)\033[0m\n" "$i" "$total" "$kind" "$name"
+                    else
+                        printf "  \033[0;34m[%d/%d]\033[0m Installing %s: %s\n" "$i" "$total" "$kind" "$name"
+                        # Extract optional URL for custom taps
+                        local tap_url=$(printf '%s' "$line" | sed -E 's/^tap "[^"]+" *, *"([^"]+)".*/\1/')
+                        if [[ "$tap_url" != "$line" && "$tap_url" != "$name" ]]; then
+                            brew tap "$name" "$tap_url" 2>&1 | tee -a /tmp/brew-install.log
+                        else
+                            brew tap "$name" 2>&1 | tee -a /tmp/brew-install.log
+                        fi
+                        if [ ${PIPESTATUS[0]} -eq 0 ]; then
+                            print_success "  installed: $name"
+                        else
+                            print_warning "  failed: $name"
+                            ((failed++))
+                        fi
+                    fi
+                    ;;
+                brew)
+                    if brew list --versions "$name" &>/dev/null; then
+                        printf "  \033[0;34m[%d/%d]\033[0m %s: %s \033[0;32m(already installed)\033[0m\n" "$i" "$total" "$kind" "$name"
+                    else
+                        printf "  \033[0;34m[%d/%d]\033[0m Installing %s: %s\n" "$i" "$total" "$kind" "$name"
+                        brew install "$name" 2>&1 | tee -a /tmp/brew-install.log
+                        if [ ${PIPESTATUS[0]} -eq 0 ]; then
+                            print_success "  installed: $name"
+                        else
+                            print_warning "  failed: $name"
+                            ((failed++))
+                        fi
+                    fi
+                    ;;
+                cask)
+                    if brew list --cask "$name" &>/dev/null; then
+                        printf "  \033[0;34m[%d/%d]\033[0m %s: %s \033[0;32m(already installed)\033[0m\n" "$i" "$total" "$kind" "$name"
+                    else
+                        printf "  \033[0;34m[%d/%d]\033[0m Installing %s: %s\n" "$i" "$total" "$kind" "$name"
+                        brew install --cask "$name" 2>&1 | tee -a /tmp/brew-install.log
+                        if [ ${PIPESTATUS[0]} -eq 0 ]; then
+                            print_success "  installed: $name"
+                        else
+                            print_warning "  failed: $name"
+                            ((failed++))
+                        fi
+                    fi
+                    ;;
+                vscode)
+                    if ! command -v code &>/dev/null; then
+                        printf "  \033[0;34m[%d/%d]\033[0m %s: %s \033[0;33m(skipped - code CLI not found)\033[0m\n" "$i" "$total" "$kind" "$name"
+                    elif code --list-extensions 2>/dev/null | grep -qix "$name"; then
+                        printf "  \033[0;34m[%d/%d]\033[0m %s: %s \033[0;32m(already installed)\033[0m\n" "$i" "$total" "$kind" "$name"
+                    else
+                        printf "  \033[0;34m[%d/%d]\033[0m Installing %s: %s\n" "$i" "$total" "$kind" "$name"
+                        code --install-extension "$name" 2>&1 | tee -a /tmp/brew-install.log
+                        if [ ${PIPESTATUS[0]} -eq 0 ]; then
+                            print_success "  installed: $name"
+                        else
+                            print_warning "  failed: $name"
+                            ((failed++))
+                        fi
+                    fi
+                    ;;
+                npm)
+                    if ! command -v npm &>/dev/null; then
+                        printf "  \033[0;34m[%d/%d]\033[0m %s: %s \033[0;33m(skipped - npm not found)\033[0m\n" "$i" "$total" "$kind" "$name"
+                    elif npm ls -g "$name" &>/dev/null; then
+                        printf "  \033[0;34m[%d/%d]\033[0m %s: %s \033[0;32m(already installed)\033[0m\n" "$i" "$total" "$kind" "$name"
+                    else
+                        printf "  \033[0;34m[%d/%d]\033[0m Installing %s: %s\n" "$i" "$total" "$kind" "$name"
+                        npm install -g "$name" 2>&1 | tee -a /tmp/brew-install.log
+                        if [ ${PIPESTATUS[0]} -eq 0 ]; then
+                            print_success "  installed: $name"
+                        else
+                            print_warning "  failed: $name"
+                            ((failed++))
+                        fi
+                    fi
+                    ;;
+            esac
+        done 3< "$USERDATA_DIR/Brewfile"
 
         # Stop sleep prevention and sudo keep-alive
         kill "$caffeinate_pid" 2>/dev/null
@@ -673,11 +773,11 @@ restore_config() {
         sudo -k
 
         echo ""
-        if [ $brew_exit -eq 0 ]; then
-            print_success "Homebrew packages installed"
+        if [ "$failed" -eq 0 ]; then
+            print_success "All $total items processed successfully"
             mark_phase_done "homebrew-packages"
         else
-            print_warning "Some packages may have failed (check /tmp/brew-install.log)"
+            print_warning "$failed item(s) failed - re-run restore to retry (installed items are skipped). See /tmp/brew-install.log"
         fi
     else
         print_error "Brewfile not found or empty"
