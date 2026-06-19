@@ -294,6 +294,41 @@ backup_config() {
     fi
     echo ""
 
+    # Scan installed applications
+    echo "━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━"
+    echo "Scanning installed applications..."
+    echo "━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━"
+
+    # Get all applications from /Applications and ~/Applications
+    {
+        ls -1 /Applications/*.app 2>/dev/null | sed 's|/Applications/||' | sed 's|.app$||'
+        ls -1 ~/Applications/*.app 2>/dev/null | sed 's|.*/Applications/||' | sed 's|.app$||'
+    } | sort -u > "$USERDATA_DIR/applications-all.txt"
+
+    # Get Homebrew casks (if Homebrew exists)
+    if command -v brew &> /dev/null; then
+        brew list --cask 2>/dev/null | sort > "$USERDATA_DIR/applications-homebrew.txt"
+    else
+        touch "$USERDATA_DIR/applications-homebrew.txt"
+    fi
+
+    # Find manually installed apps (in /Applications but not in Homebrew)
+    comm -23 "$USERDATA_DIR/applications-all.txt" \
+             "$USERDATA_DIR/applications-homebrew.txt" \
+             > "$USERDATA_DIR/applications-manual.txt"
+
+    # Show summary
+    local total_apps=$(wc -l < "$USERDATA_DIR/applications-all.txt" | tr -d ' ')
+    local homebrew_apps=$(wc -l < "$USERDATA_DIR/applications-homebrew.txt" | tr -d ' ')
+    local manual_apps=$(wc -l < "$USERDATA_DIR/applications-manual.txt" | tr -d ' ')
+
+    print_success "Found $total_apps applications"
+    print_info "  - $homebrew_apps via Homebrew (will auto-restore)"
+    if [ $manual_apps -gt 0 ]; then
+        print_warning "  - $manual_apps manual installs (see applications-manual.txt)"
+    fi
+    echo ""
+
     # Configuration directories
     echo "━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━"
     echo "Backing up configuration directories..."
@@ -407,6 +442,7 @@ backup_config() {
     cp ~/.npmrc "$USERDATA_DIR/npmrc" 2>/dev/null && print_success ".npmrc" || print_error ".npmrc (not found)"
     cp ~/.vimrc "$USERDATA_DIR/vimrc" 2>/dev/null && print_success ".vimrc" || print_error ".vimrc (not found)"
     cp ~/.tmux.conf "$USERDATA_DIR/tmux.conf" 2>/dev/null && print_success ".tmux.conf" || print_error ".tmux.conf (not found)"
+    cp ~/.netrc "$USERDATA_DIR/netrc" 2>/dev/null && print_success ".netrc" || print_error ".netrc (not found)"
     echo ""
 
     # VS Code settings (with exclusions)
@@ -493,6 +529,12 @@ backup_config() {
     [ -f "$USERDATA_DIR/zshrc" ] && echo "  ✓ Shell configs"
     [ -f "$USERDATA_DIR/gitconfig" ] && echo "  ✓ Git config"
     [ -f "$USERDATA_DIR/Brewfile" ] && echo "  ✓ Homebrew packages ($(wc -l < "$USERDATA_DIR/Brewfile" | tr -d ' ') items)"
+
+    # Show manual applications if any exist
+    if [ -f "$USERDATA_DIR/applications-manual.txt" ] && [ -s "$USERDATA_DIR/applications-manual.txt" ]; then
+        local manual_count=$(wc -l < "$USERDATA_DIR/applications-manual.txt" | tr -d ' ')
+        echo "  ⚠ Manual apps detected ($manual_count - see applications-manual.txt)"
+    fi
 
     echo ""
     echo "━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━"
@@ -656,6 +698,7 @@ restore_config() {
     [ -f "$USERDATA_DIR/npmrc" ] && cp "$USERDATA_DIR/npmrc" ~/.npmrc && print_success ".npmrc restored"
     [ -f "$USERDATA_DIR/vimrc" ] && cp "$USERDATA_DIR/vimrc" ~/.vimrc && print_success ".vimrc restored"
     [ -f "$USERDATA_DIR/tmux.conf" ] && cp "$USERDATA_DIR/tmux.conf" ~/.tmux.conf && print_success ".tmux.conf restored"
+    [ -f "$USERDATA_DIR/netrc" ] && cp "$USERDATA_DIR/netrc" ~/.netrc && chmod 600 ~/.netrc && print_success ".netrc restored"
     echo ""
 
     # Restore VS Code
@@ -686,6 +729,25 @@ restore_config() {
 
     if [ -f "$USERDATA_DIR/python-packages.txt" ]; then
         print_info "To restore Python packages: pip3 install -r $USERDATA_DIR/python-packages.txt"
+    fi
+
+    # Show manual applications that need reinstalling
+    if [ -f "$USERDATA_DIR/applications-manual.txt" ] && [ -s "$USERDATA_DIR/applications-manual.txt" ]; then
+        echo ""
+        echo "━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━"
+        print_warning "Manual Application Reinstall Required:"
+        echo "━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━"
+        echo ""
+        echo "These apps were manually installed on your old Mac."
+        echo "You need to download and install them again:"
+        echo ""
+        
+        cat "$USERDATA_DIR/applications-manual.txt" | while read -r app; do
+            echo "  ⚠ $app"
+        done
+        
+        echo ""
+        print_info "Full list saved: $USERDATA_DIR/applications-manual.txt"
     fi
     echo ""
 
@@ -723,6 +785,18 @@ view_backup() {
 
     # Check what's backed up
     [ -f "$USERDATA_DIR/Brewfile" ] && print_success "Homebrew packages ($(wc -l < "$USERDATA_DIR/Brewfile" | tr -d ' ') items)"
+    
+    # Show application details
+    if [ -f "$USERDATA_DIR/applications-all.txt" ]; then
+        local total_apps=$(wc -l < "$USERDATA_DIR/applications-all.txt" | tr -d ' ')
+        local homebrew_apps=$(wc -l < "$USERDATA_DIR/applications-homebrew.txt" 2>/dev/null | tr -d ' ')
+        local manual_apps=$(wc -l < "$USERDATA_DIR/applications-manual.txt" 2>/dev/null | tr -d ' ')
+        
+        print_success "Applications: $total_apps total"
+        [ $homebrew_apps -gt 0 ] && echo "    - $homebrew_apps via Homebrew (auto-restore)"
+        [ $manual_apps -gt 0 ] && echo "    - $manual_apps manual installs (manual reinstall needed)"
+    fi
+    
     [ -d "$USERDATA_DIR/claude-config" ] && print_success "Claude config"
     [ -d "$USERDATA_DIR/cursor-config" ] && print_success "Cursor config"
     [ -d "$USERDATA_DIR/aws-config" ] && print_success "AWS config"
